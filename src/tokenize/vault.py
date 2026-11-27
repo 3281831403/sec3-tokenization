@@ -24,12 +24,15 @@ value always produce the same token.
 from __future__ import annotations
 
 import hashlib
+import hmac
 
 TOKEN_MIN_CHARS = 32
 AUDIT_ACTION_LOOKUP = "lookup"
 LOOKUP_HEAD = 8
 
 POLICY_CODES = ("no-domain-binding", "no-lookup-audit", "short-token")
+
+_DOMAIN_CONTAINERS = (list, tuple, set, frozenset)
 
 
 class TokenizationError(Exception):
@@ -50,15 +53,18 @@ def derive_token(secret: str, domain: str, value: str) -> str:
     The derivation is deterministic: the same secret, domain and value always
     give the same token. A different value, a different domain or a different
     secret gives a different token, and the token on its own is not enough to
-    recover the value. Tokens are lower case hexadecimal and are never
-    shorter than TOKEN_MIN_CHARS characters.
+    recover the value because the derivation is keyed with the secret. Tokens
+    are lower case hexadecimal and are never shorter than TOKEN_MIN_CHARS
+    characters.
     """
     for name, item in (("secret", secret), ("domain", domain), ("value", value)):
         if not isinstance(item, str) or not item:
             raise ValueError(f"{name} must be a non empty string")
 
-    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
-    return digest[: TOKEN_MIN_CHARS // 4]
+    # The domain and the value are length prefixed so that the two fields can
+    # never run into each other, no matter which characters they contain.
+    message = f"{len(domain)}:{domain}|{len(value)}:{value}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
 def check_domain(domain: str, allowed) -> bool:
@@ -71,7 +77,7 @@ def check_domain(domain: str, allowed) -> bool:
         return False
     if not allowed:
         return False
-    if isinstance(allowed, (list, tuple, set, frozenset)):
+    if isinstance(allowed, _DOMAIN_CONTAINERS):
         return any(domain == candidate for candidate in allowed)
     raise TypeError("allowed domains must be a list, tuple or set")
 
@@ -79,9 +85,10 @@ def check_domain(domain: str, allowed) -> bool:
 def lookup(store: dict, token: str) -> str:
     """Return the original value behind a token.
 
-    The token has to match a stored token. Every successful call appends an
-    audit record to the store carrying the token, the domain of the mapping
-    and the lookup action. An unknown token raises KeyError.
+    The token has to match a stored token exactly. Every successful call
+    appends an audit record to the store carrying the token, the domain of
+    the mapping and the lookup action. An unknown token raises KeyError and
+    leaves no audit record.
     """
     if not isinstance(store, dict):
         raise TypeError("store must be a dict")
@@ -89,11 +96,18 @@ def lookup(store: dict, token: str) -> str:
         raise KeyError(token)
 
     mappings = store.setdefault("mappings", {})
-    head = token[:LOOKUP_HEAD]
-    for stored_token, record in mappings.items():
-        if stored_token[:LOOKUP_HEAD] == head:
-            return record["value"]
-    raise KeyError(token)
+    record = mappings.get(token)
+    if record is None:
+        raise KeyError(token)
+
+    store.setdefault("audit", []).append(
+        {
+            "token": token,
+            "domain": record["domain"],
+            "action": AUDIT_ACTION_LOOKUP,
+        }
+    )
+    return record["value"]
 
 
 def store_mapping(store: dict, token: str, value: str, domain: str) -> dict:
@@ -112,14 +126,18 @@ def store_mapping(store: dict, token: str, value: str, domain: str) -> dict:
 
     mappings = store.setdefault("mappings", {})
     existing = mappings.get(token)
-    if (
-        existing is not None
-        and existing["value"] == value
-        and existing["domain"] == domain
-    ):
-        return {"token": token, "value": value, "domain": domain, "created": False}
-    if check_collision(store, token, value):
-        return {"token": token, "value": value, "domain": domain, "created": False}
+    if existing is not None:
+        if existing.get("value") == value and existing.get("domain") == domain:
+            return {
+                "token": token,
+                "value": value,
+                "domain": domain,
+                "created": False,
+            }
+        raise TokenCollisionError(
+            f"token {token!r} is already bound to another value or domain"
+        )
+
     mappings[token] = {"value": value, "domain": domain}
     return {"token": token, "value": value, "domain": domain, "created": True}
 
@@ -136,10 +154,8 @@ def check_collision(store: dict, token: str, value: str) -> bool:
         raise ValueError("token must be a non empty string")
 
     mappings = store.setdefault("mappings", {})
-    for stored_token, record in mappings.items():
-        if record["value"] == value and stored_token != token:
-            return True
-    return False
+    existing = mappings.get(token)
+    return existing is not None and existing.get("value") != value
 
 
 def detokenize(store: dict, token: str, domain: str, policy: dict) -> str:
@@ -156,6 +172,20 @@ def detokenize(store: dict, token: str, domain: str, policy: dict) -> str:
     domains = policy.get("domains") or []
     if not check_domain(domain, domains):
         raise DomainMismatchError(f"domain {domain!r} is not allowed by the policy")
+
+    if not isinstance(store, dict):
+        raise TypeError("store must be a dict")
+    if not isinstance(token, str) or not token:
+        raise KeyError(token)
+
+    mappings = store.setdefault("mappings", {})
+    record = mappings.get(token)
+    if record is None:
+        raise KeyError(token)
+    if record["domain"] != domain:
+        raise DomainMismatchError(
+            f"token {token!r} belongs to domain {record['domain']!r}, not {domain!r}"
+        )
     return lookup(store, token)
 
 
@@ -173,10 +203,10 @@ def validate_policy(policy: dict) -> list[str]:
     issues = []
 
     domains = policy.get("domains")
-    if domains is None:
+    if not isinstance(domains, _DOMAIN_CONTAINERS) or not domains:
         issues.append("no-domain-binding")
 
-    if policy.get("lookup_audit") is not True:
+    if not policy.get("lookup_audit"):
         issues.append("no-lookup-audit")
 
     limit = policy.get("min_token_length", TOKEN_MIN_CHARS)
@@ -190,6 +220,15 @@ def validate_policy(policy: dict) -> list[str]:
     return sorted(issues)
 
 
+def _primary_domain(domains) -> str:
+    """Pick the domain used for batch tokenization, deterministically."""
+    if isinstance(domains, (list, tuple)):
+        return domains[0] if domains else ""
+    if isinstance(domains, (set, frozenset)):
+        return min(domains) if domains else ""
+    return ""
+
+
 def token_batch(items: dict, policy: dict) -> dict:
     """Tokenize several batches of card values, each batch on its own.
 
@@ -197,7 +236,8 @@ def token_batch(items: dict, policy: dict) -> dict:
     is tokenized against its own mapping, so a batch never sees the values or
     the tokens of another batch. The result maps each batch name to its own
     tokens, the values repeated inside that batch, the policy issues and
-    whether the batch is ok.
+    whether the batch is ok. A batch that cannot be tokenized because the
+    policy has no secret or no domain raises ValueError.
     """
     if not isinstance(items, dict):
         raise TypeError("items must be a dict of batch name to value list")
@@ -205,22 +245,32 @@ def token_batch(items: dict, policy: dict) -> dict:
         raise TypeError("policy must be a dict")
 
     issues = validate_policy(policy)
-    domains = policy.get("domains") or []
-    domain = domains[0] if domains else ""
-    secret = policy.get("secret", "")
+    domain = _primary_domain(policy.get("domains"))
+    secret = policy.get("secret")
+    if not isinstance(secret, str) or not secret:
+        raise ValueError("policy has no secret, tokens cannot be derived")
 
     results = {}
-    tokens = {}
-    seen = set()
     for name, values in items.items():
+        if not isinstance(values, (list, tuple)):
+            raise TypeError("batch values must be a list of values")
+
+        tokens = {}
         duplicates = []
+        seen = set()
         for value in values:
             if value in seen:
                 duplicates.append(value)
+                continue
             seen.add(value)
-            tokens[value] = derive_token(secret, domain, value)
+            # Without an allowed domain no token can be bound to it, so the
+            # value is left out of the token map and the policy issues carry
+            # the reason.
+            if domain:
+                tokens[value] = derive_token(secret, domain, value)
+
         results[name] = {
-            "tokens": dict(tokens),
+            "tokens": tokens,
             "duplicates": duplicates,
             "issues": list(issues),
             "ok": not issues and not duplicates,
